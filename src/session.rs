@@ -8,6 +8,12 @@ use openrussh_client::russh::client::Handler;
 
 use anyhow::{Context as _, Result};
 
+use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncWrite, AsyncWriteExt as _, Interest};
+
+use std::io;
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd};
+
 pub(crate) async fn run<H: Handler>(
     conn: &Connection<H>,
     session: Session,
@@ -16,8 +22,6 @@ pub(crate) async fn run<H: Handler>(
     send_env: Option<&[String]>,
     events: &mut Events,
 ) -> Result<u8> {
-    use std::os::fd::AsFd as _;
-
     if matches!(session, Session::None) {
         tracing::debug!("Entering forwarding-only session.");
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(200));
@@ -80,16 +84,18 @@ pub(crate) async fn run<H: Handler>(
     tracing::debug!("Entering session.");
     {
         let (writer, reader) = child.channel();
-        let input = if stdin_null {
+        let mut input = if stdin_null {
             None
         } else {
             Some(Input::new(fd)?)
         };
 
-        let mut mode = input.as_ref().and_then(Input::mode);
+        // Keep the input guard alive while draining output. The standard streams
+        // can share its O_NONBLOCK flag through the same open file description.
+        let mode = input.as_ref().and_then(Input::mode);
 
-        let input = send_input(
-            input,
+        let send = send_input(
+            input.as_mut(),
             writer,
             &term,
             mode,
@@ -97,7 +103,7 @@ pub(crate) async fn run<H: Handler>(
         );
 
         let output = read_output(reader);
-        tokio::pin!(input, output);
+        tokio::pin!(send, output);
         let mut input_done = false;
 
         loop {
@@ -106,9 +112,8 @@ pub(crate) async fn run<H: Handler>(
                     res?;
                     break;
                 }
-                res = &mut input, if !input_done => {
+                res = &mut send, if !input_done => {
                     input_done = true;
-                    mode = None;
 
                     match res {
                         Ok(InputEnd::Eof) => {},
@@ -271,13 +276,13 @@ enum InputEnd {
 }
 
 async fn send_input(
-    input: Option<Input<'_>>,
+    input: Option<&mut Input<'_>>,
     writer: ChildIn<'_>,
     term: &Terminal<'_>,
     mode: Option<InputMode<'_>>,
     escape_char: Option<u8>,
 ) -> Result<InputEnd> {
-    let Some(mut input) = input else {
+    let Some(input) = input else {
         writer.eof().await?;
 
         return Ok(InputEnd::Eof);
@@ -333,24 +338,84 @@ fn input_closed(e: &anyhow::Error) -> bool {
 }
 
 async fn read_output(mut reader: ChildOut<'_>) -> Result<()> {
-    use tokio::io::AsyncWriteExt as _;
+    let stdout = io::stdout();
+    let stderr = io::stderr();
+    let mut stdout = Output::new(stdout.as_fd(), tokio::io::stdout())?;
+    let mut stderr = Output::new(stderr.as_fd(), tokio::io::stderr())?;
 
-    let mut stdout = tokio::io::stdout();
-    let mut stderr = tokio::io::stderr();
     while let Some(chunk) = reader.read_next().await {
         match chunk {
-            Chunk::Stdout(data) => {
-                stdout.write_all(&data).await?;
-                stdout.flush().await?;
-            }
-            Chunk::Stderr(data) => {
-                stderr.write_all(&data).await?;
-                stderr.flush().await?;
-            }
+            Chunk::Stdout(data) => stdout.write_all(&data).await?,
+            Chunk::Stderr(data) => stderr.write_all(&data).await?,
         }
     }
 
     Ok(())
+}
+
+enum Output<'fd, W> {
+    Blocking(W),
+    Poll(AsyncFd<BorrowedFd<'fd>>),
+}
+
+impl<'fd, W: AsyncWrite + Unpin> Output<'fd, W> {
+    fn new(fd: BorrowedFd<'fd>, writer: W) -> io::Result<Self> {
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+        if flags == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        if flags & libc::O_NONBLOCK == 0 {
+            return Ok(Self::Blocking(writer));
+        }
+
+        // SAFETY: The borrow keeps the descriptor valid. Output keeps it in
+        // place and drops the registration within that borrow.
+        match unsafe { AsyncFd::register_with_interest(fd, Interest::WRITABLE) } {
+            Ok(fd) => Ok(Self::Poll(fd)),
+            Err(e) => {
+                let (_, e) = e.into_parts();
+                if e.raw_os_error() == Some(libc::EPERM) {
+                    Ok(Self::Blocking(writer))
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    async fn write_all(&mut self, mut buf: &[u8]) -> io::Result<()> {
+        let fd = match self {
+            Self::Blocking(writer) => {
+                writer.write_all(buf).await?;
+
+                return writer.flush().await;
+            }
+            Self::Poll(fd) => fd,
+        };
+
+        while !buf.is_empty() {
+            let result = fd
+                .async_io(Interest::WRITABLE, |fd| {
+                    let n = unsafe { libc::write(fd.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
+                    if n == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+
+                    Ok(n.unsigned_abs())
+                })
+                .await;
+
+            match result {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                // write(2) reports at most the supplied byte count on success.
+                Ok(n) => buf = &buf[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+
+        Ok(())
+    }
 }
 
 enum Escapes {
@@ -535,11 +600,61 @@ fn escape_help(key: u8) -> impl std::fmt::Display {
 
 #[cfg(test)]
 mod tests {
-    use super::{Escape, Escapes, escape_help, escape_key, input_closed, selected_environment};
+    use super::{
+        Escape, Escapes, Input, Output, escape_help, escape_key, input_closed, selected_environment,
+    };
 
     use openrussh_client::russh::Error;
 
     use std::io::{self, ErrorKind};
+
+    #[tokio::test]
+    async fn shared_nonblocking_output_waits_for_space_and_preserves_bytes() {
+        use tokio::io::AsyncReadExt as _;
+        use tokio::net::UnixStream;
+        use tokio::time::{Duration, timeout};
+
+        use std::future::{Future as _, poll_fn};
+        use std::io::Write as _;
+        use std::os::fd::AsFd as _;
+        use std::os::unix::net::UnixStream as StdUnixStream;
+        use std::pin::pin;
+        use std::task::Poll;
+
+        let (stream, peer) = StdUnixStream::pair().unwrap();
+        let input = Input::new(stream.as_fd()).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut peer = UnixStream::from_std(peer).unwrap();
+
+        let prefix = [b'a'; 4096];
+        let mut queued = 0;
+        loop {
+            match (&stream).write(&prefix) {
+                Ok(n) if n > 0 => queued += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                other => panic!("Unexpected write result while filling the socket: {other:?}"),
+            }
+        }
+
+        let mut expected = vec![b'a'; queued];
+        let payload = b"0123456789".repeat(32_768);
+        expected.extend_from_slice(&payload);
+        let mut received = vec![0; expected.len()];
+
+        let mut output = Output::new(stream.as_fd(), tokio::io::sink()).unwrap();
+        let mut write = pin!(output.write_all(&payload));
+        assert!(poll_fn(|cx| Poll::Ready(write.as_mut().poll(cx).is_pending())).await);
+
+        timeout(Duration::from_secs(3), async {
+            tokio::try_join!(write, peer.read_exact(&mut received))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(received, expected);
+        drop(input);
+    }
 
     #[test]
     fn send_env_matches_names_and_removes_previously_configured_patterns() {
