@@ -94,7 +94,7 @@ pub(crate) async fn run<H: Handler>(
         // can share its O_NONBLOCK flag through the same open file description.
         let mode = input.as_ref().and_then(Input::mode);
 
-        let send = send_input(
+        let input = send_input(
             input.as_mut(),
             writer,
             &term,
@@ -103,7 +103,7 @@ pub(crate) async fn run<H: Handler>(
         );
 
         let output = read_output(reader);
-        tokio::pin!(send, output);
+        tokio::pin!(input, output);
         let mut input_done = false;
 
         loop {
@@ -112,7 +112,7 @@ pub(crate) async fn run<H: Handler>(
                     res?;
                     break;
                 }
-                res = &mut send, if !input_done => {
+                res = &mut input, if !input_done => {
                     input_done = true;
 
                     match res {
