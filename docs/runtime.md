@@ -164,7 +164,7 @@ User authentication keys, server host keys, key-exchange algorithms, ciphers, an
 
 ## Standard streams and exit status
 
-Input and output are pumped concurrently. Local stdin is sent as channel input; ordinary channel data goes to stdout and extended stderr data goes to stderr. Each output chunk is written and flushed. This concurrency is necessary when both endpoints write enough data to fill their respective buffers.
+Input and output are pumped concurrently. Local stdin is sent as channel input. Ordinary channel data goes to stdout and extended stderr data goes to stderr. When a nonblocking output stream fills, the client waits for space and resumes writing the rest of the chunk. Concurrent input and output allow both endpoints to keep sending data as their buffers drain.
 
 Local input EOF sends SSH channel EOF after forwarding an unfinished escape prefix. The output side continues to drain, including a queued remote exit status. A peer closing its input early (`SendError` or `BrokenPipe`) also allows output and status collection to finish. Other local input and SSH errors propagate as failures. `-n` takes the EOF path without opening a local input reader.
 
@@ -191,7 +191,8 @@ implements Tokio's `AsyncRead`. It duplicates stdin's descriptor
 with close-on-exec set while preserving the original descriptor's flags. Polling
 uses `AsyncFd<OwnedFd>`; an `EPERM` registration failure transfers that same owned
 descriptor to the Tokio file-reader fallback. A guard restores the captured
-shared file-status flags when polling input ends or is cancelled.
+shared file-status flags when the session ends or is cancelled. The guard stays
+active while output drains because stdin and the output streams can share flags.
 
 Escape processing is enabled for sessions requesting a PTY, except `-W`. A prefix is recognized at the start of input and immediately after carriage return or newline. Prefix state survives input-buffer boundaries.
 
